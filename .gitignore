@@ -1,4 +1,5 @@
 build/
+build-bench/
 *.nso
 *.elf
 *.map
