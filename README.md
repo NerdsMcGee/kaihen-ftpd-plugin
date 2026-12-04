@@ -12,8 +12,7 @@ listens on port **5000**.
 - Upload, download, resume (`REST`) and append (`APPE`).
 - Pipelined transfers: a worker thread reads or writes the SD card in
   512 KiB blocks while the session thread moves the other block over the
-  network, and TCP buffers grow to 256 KiB. About 39 MB/s up and 41 MB/s
-  down over WiFi (the first version did about 9 MB/s up).
+  network, and TCP buffers grow to 256 KiB. See [Performance](#performance).
 - Small footprint: a fixed 2 MiB heap for the socket pool and sessions;
   the 1 MiB of buffers each transfer needs is taken from the process heap
   only while transfers run. `STAT` shows the memory in use.
@@ -27,6 +26,25 @@ listens on port **5000**.
 
 There is no authentication: any user name and password are accepted. Use it
 only on a network you trust.
+
+## Performance
+
+Measured on a Switch 2:
+
+| | v1.0.0 | v1.1.0 |
+|---|---|---|
+| Upload, WiFi (256 MiB) | 8.7 MB/s | about 39 MB/s |
+| Download, WiFi (256 MiB) | about 15 MB/s | about 41 MB/s |
+| Upload, wired (512 MiB) | not measured | 101.8 MB/s |
+| Download, wired (512 MiB) | not measured | 96.0 MB/s |
+| Four clients at once, wired | not measured | 100.3 MB/s up, 95.1 MB/s down in total |
+| Memory, idle | 2 MiB heap | 2 MiB heap (2268 KiB for the whole process) |
+| Memory, while transferring | 2 MiB heap | plus 2 MiB for one or two transfers, 4 MiB for three or four, given back afterwards |
+
+v1.0.0 received 32 KiB, wrote it to the SD card, and only then received
+again, so the network sat idle during every write. Over WiFi the network
+is now the limit. The idle memory is the same as v1.0.0's; the buffer
+sizes were chosen by measuring, keeping only what makes transfers faster.
 
 ## Install
 
@@ -52,7 +70,8 @@ export PATH="$DEVKITPRO/devkitA64/bin:$DEVKITPRO/tools/bin:$PATH"
 make
 ```
 
-This produces `ftpd.nso`. Built and tested with ounce-devkit `20261113f`.
+This produces `ftpd.nso`. v1.1.0 was built and tested with devkitA64
+`r30-1`, libounce `20261127-1` and libkaihen `20261201.1-1`.
 
 ## Configuration
 
