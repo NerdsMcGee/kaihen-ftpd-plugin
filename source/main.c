@@ -14,6 +14,24 @@
 // turns away extra clients with "421", retries transient accept() errors,
 // rebuilds the listening socket if it stops working, and times out idle or
 // stalled clients.
+//
+// Throughput: uploads ran at about 9.5 MB/s because one thread received
+// 32 KiB, wrote it to the SD card, and only then received again, so the
+// network sat idle during every SD write and the file grew 32 KiB at a time.
+// Now a worker thread does the SD side of each transfer: the session thread
+// receives (or sends) into one of PIPE_CHUNKS buffers of PIPE_CHUNK_SIZE
+// while the worker writes (or reads) the other, and the card sees large
+// writes. TCP buffers grow to SOCK_BUF_MAX, set on the passive listener so
+// that the window scale is negotiated. Measured on hardware (2026-12-04,
+// 256 MiB over WiFi): 256 KiB TCP buffers and 2 x 512 KiB transfer buffers
+// give about 39 MB/s up and 41 MB/s down; smaller ones are slower, more
+// transfer buffers are not faster.
+//
+// Memory: newlib's heap is a fixed SMALL_HEAP_SIZE area in .bss for the
+// socket pool and the sessions. Transfer buffers live in the process heap,
+// which exists only while transfers run and is given back when they end.
+// If it cannot grow, buffers come from the small heap at a smaller size, or
+// the transfer runs serially as before. STAT shows the memory in use.
 
 #include <switch.h>
 #include <kaihen/plugin.h>
@@ -29,6 +47,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <malloc.h>
 #include <unistd.h>
 
 #define FTP_PORT            5000
@@ -44,12 +63,60 @@
 #define DATA_IO_TIMEOUT_S   60
 #define ONE_SECOND_NS       1000000000ULL
 
+// Transfer pipeline: buffers per transfer and their largest size. Smaller
+// sizes are tried when the heap is short (see pipe_alloc).
+#define PIPE_CHUNKS         2
+#define PIPE_CHUNK_SIZE     0x80000
+#define PIPE_CHUNK_MIN      0x10000
+#define WORKER_STACK_SIZE   0x4000
+
+// Largest TCP send/receive buffer of a socket (BSD autotunes up to it).
+#define SOCK_BUF_MAX        0x40000
+
+// Sockets the pool holds at full buffer size (BSD sb_efficiency). Three
+// covers MAX_CLIENTS data connections at SOCK_BUF_MAX in one direction
+// (4 x 256 KiB) with room left for the control connections: when the pool
+// runs out, every socket of the process stalls.
+#define SOCK_EFFICIENCY     3
+
+// Size of newlib's heap (see g_small_heap): the socket pool
+// (2 * SOCK_BUF_MAX * SOCK_EFFICIENCY = 1.5 MiB) plus 512 KiB for the
+// sessions (about 80 KiB each with their stacks) and the rest.
+#define SMALL_HEAP_SIZE     0x200000
+
+// The process heap grows and shrinks in these steps (svcSetHeapSize).
+#define HEAP_STEP           0x200000
+
 // Plugin process setup (see <kaihen/plugin.h>).
 u32    __nx_applet_type     = AppletType_None;
-size_t __nx_heap_size       = 0x200000;
 u32    __nx_fs_num_sessions = 3;
 void __appInit(void) {}
 void __appExit(void) {}
+
+static size_t g_heap_size;
+static u32    g_sock_buf_max;
+// Per-socket buffer and transfer buffers actually used. Fixed in release
+// builds; a bench build (make BENCH=1) changes them with SITE TUNE.
+static u32    g_sock_buf;
+static int    g_pipe_chunks = PIPE_CHUNKS;
+static size_t g_pipe_chunk  = PIPE_CHUNK_SIZE;
+static u32    g_sock_pool;
+
+// newlib's heap is a fixed area in .bss, sized for the idle server: the
+// socket pool, the sessions and their thread stacks. Transfer buffers do
+// not come from it but from the process heap, which exists only while a
+// transfer runs (see "Transfer memory").
+static u8 g_small_heap[SMALL_HEAP_SIZE] __attribute__((aligned(0x1000)));
+
+// Replaces libounce's weak __libnx_initheap, which would reserve a process
+// heap for the program's whole life.
+void __libnx_initheap(void) {
+    extern char *fake_heap_start;
+    extern char *fake_heap_end;
+    fake_heap_start = (char *)g_small_heap;
+    fake_heap_end   = (char *)g_small_heap + sizeof g_small_heap;
+    g_heap_size     = sizeof g_small_heap;
+}
 
 static FsFileSystem g_sd;
 
@@ -82,6 +149,28 @@ typedef struct {
 } Session;
 
 typedef enum { DATA_OK, DATA_FAILED, CTRL_LOST } DataStatus;
+
+// One transfer's buffers, passed between the session thread (network side)
+// and a worker thread (SD side). `free_sem` counts empty buffers, `full_sem`
+// filled ones; both sides walk the buffers in the same order. A buffer with
+// length 0 marks the end of the transfer.
+typedef struct {
+    u8       *buf[PIPE_CHUNKS];
+    size_t    len[PIPE_CHUNKS];
+    size_t    chunk;
+    Semaphore free_sem;
+    Semaphore full_sem;
+    Thread    thread;
+    FsFile   *file;
+    s64       off;    // the worker's file offset
+    s64       end;    // RETR: file size
+    bool      failed; // the worker hit an FS error
+    bool      stop;   // RETR: the session stopped sending
+    int       count;  // buffers in use (<= PIPE_CHUNKS)
+    int       slot;   // transfer memory slot, or -1 for malloc'd buffers
+} Pipe;
+
+static bool cmd_stat(Session *s);
 
 //-----------------------------------------------------------------------------
 // Sockets
@@ -235,11 +324,22 @@ static const char *base_name(const char *path) {
 // Data connection (passive mode only)
 //-----------------------------------------------------------------------------
 
+// Asks for the largest buffers the socket pool allows. On the passive
+// listener this happens before the client connects, so the accepted socket
+// inherits it and the TCP window scale is negotiated for it. Failure is not
+// an error: BSD then keeps its defaults.
+static void set_sock_bufs(int fd) {
+    int size = (int)g_sock_buf;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof size);
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof size);
+}
+
 static bool open_pasv(Session *s, struct sockaddr_in *bound) {
     close_fd(&s->pasv);
     s->pasv = socket(AF_INET, SOCK_STREAM, 0);
     if (s->pasv < 0)
         return false;
+    set_sock_bufs(s->pasv);
     struct sockaddr_in addr = {
         .sin_family = AF_INET,
         .sin_port = 0,
@@ -267,6 +367,7 @@ static bool accept_data(Session *s) {
     close_fd(&s->pasv);
     if (s->data < 0)
         return false;
+    set_sock_bufs(s->data);
     struct timeval tv = { .tv_sec = DATA_IO_TIMEOUT_S, .tv_usec = 0 };
     setsockopt(s->data, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     setsockopt(s->data, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
@@ -286,6 +387,298 @@ static DataStatus begin_data(Session *s) {
 static bool end_data(Session *s, bool ok) {
     close_fd(&s->data);
     return ok ? reply(s, 226, "Transfer complete") : reply(s, 426, "Transfer failed");
+}
+
+//-----------------------------------------------------------------------------
+// Transfer memory
+//-----------------------------------------------------------------------------
+
+// Each running transfer owns one slot of XFER_SLOT bytes in the process
+// heap. The heap is grown to cover the highest slot in use when a transfer
+// starts and shrunk when one ends, down to nothing when the server is idle.
+#define XFER_SLOT ((size_t)PIPE_CHUNKS * PIPE_CHUNK_SIZE)
+
+static Mutex  g_xfer_lock;
+static u8    *g_xfer_base;
+static size_t g_xfer_mapped;
+static size_t g_xfer_peak;
+static bool   g_xfer_busy[MAX_CLIENTS];
+
+static size_t xfer_heap_for(int slots) {
+    size_t bytes = (size_t)slots * XFER_SLOT;
+    return (bytes + HEAP_STEP - 1) / HEAP_STEP * HEAP_STEP;
+}
+
+static bool xfer_set_heap(size_t size) {
+    void *addr = NULL;
+    if (R_FAILED(svcSetHeapSize(&addr, size)))
+        return false;
+    g_xfer_base = addr;
+    g_xfer_mapped = size;
+    if (size > g_xfer_peak)
+        g_xfer_peak = size;
+    return true;
+}
+
+// Returns a slot's memory, or NULL if the heap cannot grow.
+static u8 *xfer_acquire(int *out_slot) {
+    u8 *mem = NULL;
+    mutexLock(&g_xfer_lock);
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (g_xfer_busy[i])
+            continue;
+        size_t need = xfer_heap_for(i + 1);
+        if (need > g_xfer_mapped && !xfer_set_heap(need))
+            break;
+        g_xfer_busy[i] = true;
+        *out_slot = i;
+        mem = g_xfer_base + (size_t)i * XFER_SLOT;
+        break;
+    }
+    mutexUnlock(&g_xfer_lock);
+    return mem;
+}
+
+static void xfer_release(int slot) {
+    mutexLock(&g_xfer_lock);
+    g_xfer_busy[slot] = false;
+    int used = 0;
+    for (int i = 0; i < MAX_CLIENTS; i++)
+        if (g_xfer_busy[i])
+            used = i + 1;
+    size_t want = xfer_heap_for(used);
+    if (want < g_xfer_mapped)
+        xfer_set_heap(want);
+    mutexUnlock(&g_xfer_lock);
+}
+
+//-----------------------------------------------------------------------------
+// Transfer pipeline
+//-----------------------------------------------------------------------------
+
+static void pipe_free(Pipe *p) {
+    if (p->slot >= 0) {
+        xfer_release(p->slot);
+        p->slot = -1;
+    } else {
+        for (int i = 0; i < PIPE_CHUNKS; i++)
+            free(p->buf[i]);
+    }
+    memset(p->buf, 0, sizeof p->buf);
+}
+
+static void pipe_init(Pipe *p, int count, size_t chunk, FsFile *file, s64 off, s64 end) {
+    p->count = count;
+    p->chunk = chunk;
+    p->file = file;
+    p->off = off;
+    p->end = end;
+    semaphoreInit(&p->free_sem, (u64)count);
+    semaphoreInit(&p->full_sem, 0);
+}
+
+// Takes the buffers from a transfer memory slot. If the process heap cannot
+// grow, falls back to newlib's heap, halving the size while it is short.
+// Returns false if not even PIPE_CHUNK_MIN fits; the caller then transfers
+// serially.
+static bool pipe_alloc(Pipe *p, FsFile *file, s64 off, s64 end) {
+    memset(p, 0, sizeof *p);
+    p->slot = -1;
+    int slot;
+    u8 *mem = xfer_acquire(&slot);
+    if (mem) {
+        p->slot = slot;
+        for (int i = 0; i < g_pipe_chunks; i++)
+            p->buf[i] = mem + (size_t)i * g_pipe_chunk;
+        pipe_init(p, g_pipe_chunks, g_pipe_chunk, file, off, end);
+        return true;
+    }
+    for (size_t chunk = g_pipe_chunk; chunk >= PIPE_CHUNK_MIN; chunk /= 2) {
+        int i = 0;
+        while (i < g_pipe_chunks && (p->buf[i] = malloc(chunk)))
+            i++;
+        if (i == g_pipe_chunks) {
+            pipe_init(p, i, chunk, file, off, end);
+            return true;
+        }
+        pipe_free(p);
+    }
+    return false;
+}
+
+static bool pipe_start(Pipe *p, ThreadFunc worker) {
+    if (R_FAILED(threadCreate(&p->thread, worker, p, NULL, WORKER_STACK_SIZE,
+                              SESSION_PRIORITY, -2)))
+        return false;
+    if (R_FAILED(threadStart(&p->thread))) {
+        threadClose(&p->thread);
+        return false;
+    }
+    return true;
+}
+
+static void pipe_join(Pipe *p) {
+    threadWaitForExit(&p->thread);
+    threadClose(&p->thread);
+}
+
+// STOR worker: writes each filled buffer to the file. After an FS error it
+// keeps returning buffers unwritten, so the session never waits forever.
+static void store_worker(void *arg) {
+    Pipe *p = arg;
+    for (int i = 0;; i = (i + 1) % p->count) {
+        semaphoreWait(&p->full_sem);
+        size_t n = p->len[i];
+        if (n == 0)
+            break;
+        if (!__atomic_load_n(&p->failed, __ATOMIC_ACQUIRE)) {
+            if (R_SUCCEEDED(fsFileWrite(p->file, p->off, p->buf[i], n, FsWriteOption_None)))
+                p->off += (s64)n;
+            else
+                __atomic_store_n(&p->failed, true, __ATOMIC_RELEASE);
+        }
+        semaphoreSignal(&p->free_sem);
+    }
+}
+
+// RETR worker: reads the file into empty buffers until the end of the file,
+// an FS error or the session's stop, then posts the end marker.
+static void retr_worker(void *arg) {
+    Pipe *p = arg;
+    for (int i = 0;; i = (i + 1) % p->count) {
+        semaphoreWait(&p->free_sem);
+        u64 got = 0;
+        if (p->off < p->end && !__atomic_load_n(&p->stop, __ATOMIC_ACQUIRE)) {
+            u64 want = (u64)(p->end - p->off);
+            if (want > p->chunk)
+                want = p->chunk;
+            if (R_FAILED(fsFileRead(p->file, p->off, p->buf[i], want, FsReadOption_None, &got)) ||
+                got == 0) {
+                got = 0;
+                __atomic_store_n(&p->failed, true, __ATOMIC_RELEASE);
+            }
+            p->off += (s64)got;
+        }
+        p->len[i] = got;
+        semaphoreSignal(&p->full_sem);
+        if (got == 0)
+            break;
+    }
+}
+
+// Receives until buf is full or the client closes the connection. Returns
+// the byte count, or -1 on a socket error.
+static ssize_t recv_fill(int fd, u8 *buf, size_t cap, bool *eof) {
+    size_t got = 0;
+    while (got < cap) {
+        ssize_t n = recv(fd, buf + got, cap - got, 0);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0)
+            return -1;
+        if (n == 0) {
+            *eof = true;
+            break;
+        }
+        got += (size_t)n;
+    }
+    return (ssize_t)got;
+}
+
+// Upload: the session receives into the buffers, the worker writes them.
+static bool store_pipelined(Session *s, Pipe *p) {
+    bool ok = true;
+    bool eof = false;
+    int i = 0;
+    while (ok && !eof) {
+        semaphoreWait(&p->free_sem);
+        if (__atomic_load_n(&p->failed, __ATOMIC_ACQUIRE)) {
+            ok = false;
+            semaphoreSignal(&p->free_sem);
+            break;
+        }
+        ssize_t n = recv_fill(s->data, p->buf[i], p->chunk, &eof);
+        if (n <= 0) {
+            ok = n == 0;
+            semaphoreSignal(&p->free_sem);
+            break;
+        }
+        p->len[i] = (size_t)n;
+        semaphoreSignal(&p->full_sem);
+        i = (i + 1) % p->count;
+    }
+    // End marker. The worker frees every buffer it takes, so this wait ends.
+    semaphoreWait(&p->free_sem);
+    p->len[i] = 0;
+    semaphoreSignal(&p->full_sem);
+    pipe_join(p);
+    return ok && !p->failed;
+}
+
+// Download: the worker reads into the buffers, the session sends them.
+static bool retr_pipelined(Session *s, Pipe *p) {
+    bool ok = true;
+    for (int i = 0;; i = (i + 1) % p->count) {
+        semaphoreWait(&p->full_sem);
+        size_t n = p->len[i];
+        if (n == 0)
+            break;
+        if (ok && !send_all(s->data, p->buf[i], n)) {
+            ok = false;
+            __atomic_store_n(&p->stop, true, __ATOMIC_RELEASE);
+        }
+        semaphoreSignal(&p->free_sem);
+    }
+    pipe_join(p);
+    return ok && !p->failed && p->off == p->end;
+}
+
+// Upload without a worker: receive a block, write it, repeat.
+static bool store_serial(Session *s, FsFile *f, s64 off) {
+    for (;;) {
+        ssize_t n = recv(s->data, s->xfer, sizeof s->xfer, 0);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0)
+            return false;
+        if (n == 0)
+            return true;
+        if (R_FAILED(fsFileWrite(f, off, s->xfer, (u64)n, FsWriteOption_None)))
+            return false;
+        off += n;
+    }
+}
+
+// Download without a worker: read a block, send it, repeat.
+static bool retr_serial(Session *s, FsFile *f, s64 off, s64 size) {
+    while (off < size) {
+        u64 want = (u64)(size - off);
+        if (want > sizeof s->xfer)
+            want = sizeof s->xfer;
+        u64 got = 0;
+        if (R_FAILED(fsFileRead(f, off, s->xfer, want, FsReadOption_None, &got)) || got == 0 ||
+            !send_all(s->data, s->xfer, got))
+            return false;
+        off += (s64)got;
+    }
+    return true;
+}
+
+// Moves a file over the open data connection: pipelined when the buffers and
+// the worker thread can be had, serially otherwise. `size` is for downloads.
+static bool transfer(Session *s, FsFile *f, s64 off, s64 size, bool upload) {
+    Pipe *p = malloc(sizeof *p);
+    if (p && pipe_alloc(p, f, off, size)) {
+        if (pipe_start(p, upload ? store_worker : retr_worker)) {
+            bool ok = upload ? store_pipelined(s, p) : retr_pipelined(s, p);
+            pipe_free(p);
+            free(p);
+            return ok;
+        }
+        pipe_free(p);
+    }
+    free(p);
+    return upload ? store_serial(s, f, off) : retr_serial(s, f, off, size);
 }
 
 //-----------------------------------------------------------------------------
@@ -415,20 +808,7 @@ static bool cmd_retr(Session *s, const char *arg) {
         return ds == DATA_FAILED;
     }
 
-    bool ok = true;
-    s64 off = rest;
-    while (off < size) {
-        u64 want = (u64)(size - off);
-        if (want > sizeof s->xfer)
-            want = sizeof s->xfer;
-        u64 got = 0;
-        if (R_FAILED(fsFileRead(&f, off, s->xfer, want, FsReadOption_None, &got)) || got == 0 ||
-            !send_all(s->data, s->xfer, got)) {
-            ok = false;
-            break;
-        }
-        off += (s64)got;
-    }
+    bool ok = transfer(s, &f, rest, size, false);
     fsFileClose(&f);
     return end_data(s, ok);
 }
@@ -474,23 +854,7 @@ static bool cmd_store(Session *s, const char *arg, bool append) {
         return ds == DATA_FAILED;
     }
 
-    bool ok = true;
-    for (;;) {
-        ssize_t n = recv(s->data, s->xfer, sizeof s->xfer, 0);
-        if (n < 0 && errno == EINTR)
-            continue;
-        if (n < 0) {
-            ok = false;
-            break;
-        }
-        if (n == 0)
-            break;
-        if (R_FAILED(fsFileWrite(&f, off, s->xfer, (u64)n, FsWriteOption_None))) {
-            ok = false;
-            break;
-        }
-        off += n;
-    }
+    bool ok = transfer(s, &f, off, 0, true);
     if (R_FAILED(fsFileFlush(&f)))
         ok = false;
     fsFileClose(&f);
@@ -551,6 +915,26 @@ static bool handle(Session *s, char *line) {
             "211-Features\r\n EPSV\r\n PASV\r\n SIZE\r\n REST STREAM\r\n UTF8\r\n211 End\r\n";
         return send_all(s->ctrl, feat, sizeof feat - 1);
     }
+    if (IS("ALLO"))
+        return reply(s, 202, "No storage allocation necessary");
+    if (IS("STAT"))
+        return cmd_stat(s);
+#ifdef FTPD_BENCH
+    if (IS("SITE")) {
+        // SITE TUNE <chunk KiB> <chunks> <socket buffer KiB>, for the next transfers.
+        unsigned kib = 0, count = 0, sock = 0;
+        if (sscanf(arg, "TUNE %u %u %u", &kib, &count, &sock) != 3 &&
+            sscanf(arg, "tune %u %u %u", &kib, &count, &sock) != 3)
+            return reply(s, 501, "SITE TUNE <chunk KiB> <chunks> <socket KiB>");
+        if (kib < (PIPE_CHUNK_MIN >> 10) || kib > (PIPE_CHUNK_SIZE >> 10) || count < 2 ||
+            count > PIPE_CHUNKS || sock < 16 || sock > (g_sock_buf_max >> 10))
+            return reply(s, 501, "Out of range");
+        g_pipe_chunk = (size_t)kib << 10;
+        g_pipe_chunks = (int)count;
+        g_sock_buf = sock << 10;
+        return reply(s, 200, "Tuned: %u KiB x %u, socket %u KiB", kib, count, sock);
+    }
+#endif
     if (IS("QUIT")) {
         reply(s, 221, "Bye");
         return false;
@@ -764,28 +1148,71 @@ static void serve(Handle ready) {
     }
 }
 
-static Result sockets_init(void) {
+// The socket pool is transfer memory from the heap:
+// (largest tx buffer + largest rx buffer) * sb_efficiency.
+static Result sockets_try(u32 buf_max, u32 sessions) {
     SocketInitConfig cfg = {
-        // 64 KiB per direction, fixed, with 4x the buffer pool of the
-        // original (which used sb_efficiency = 1): 512 KiB of transfer memory.
+        // 64 KiB per direction to start; BSD grows a busy socket's buffers
+        // up to buf_max. The pool fits sb_efficiency such sockets.
         .tcp_tx_buf_size     = 0x10000,
         .tcp_rx_buf_size     = 0x10000,
-        .tcp_tx_buf_max_size = 0,
-        .tcp_rx_buf_max_size = 0,
+        .tcp_tx_buf_max_size = buf_max > 0x10000 ? buf_max : 0,
+        .tcp_rx_buf_max_size = buf_max > 0x10000 ? buf_max : 0,
         .udp_tx_buf_size     = 0,
         .udp_rx_buf_size     = 0,
-        .sb_efficiency       = 4,
-        // One BSD session per thread that can block in a socket call.
-        .num_bsd_sessions    = MAX_CLIENTS + 1,
+        .sb_efficiency       = SOCK_EFFICIENCY,
+        .num_bsd_sessions    = sessions,
         .bsd_service_type    = BsdServiceType_Auto,
     };
     Result rc = socketInitialize(&cfg);
-    if (R_FAILED(rc)) {
-        // Fewer sessions still work; threads then take turns.
-        cfg.num_bsd_sessions = 2;
-        rc = socketInitialize(&cfg);
+    if (R_SUCCEEDED(rc)) {
+        g_sock_buf_max = buf_max;
+        g_sock_buf = buf_max;
+        g_sock_pool = 2 * buf_max * cfg.sb_efficiency;
     }
     return rc;
+}
+
+static Result sockets_init(void) {
+    // One BSD session per thread that can block in a socket call. Fewer
+    // sessions still work; threads then take turns.
+    static const u32 sessions[] = { MAX_CLIENTS + 1, 2 };
+    // SOCK_BUF_MAX first (1.5 MiB pool), then a fixed 64 KiB.
+    static const u32 bufs[] = { SOCK_BUF_MAX, 0x10000 };
+    Result rc = 0;
+    for (size_t b = 0; b < sizeof bufs / sizeof bufs[0]; b++)
+        for (size_t n = 0; n < sizeof sessions / sizeof sessions[0]; n++)
+            if (R_SUCCEEDED(rc = sockets_try(bufs[b], sessions[n])))
+                return rc;
+    return rc;
+}
+
+// STAT without an argument: memory and buffer sizes.
+static bool cmd_stat(Session *s) {
+    struct mallinfo mi = mallinfo();
+    u64 used = 0;
+    svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+    mutexLock(&g_xfer_lock);
+    size_t xfer_now = g_xfer_mapped, xfer_peak = g_xfer_peak;
+    mutexUnlock(&g_xfer_lock);
+    char *buf = s->reply_buf;
+    int n = snprintf(buf, sizeof s->reply_buf,
+                     "211-kaiHEN SD FTP status\r\n"
+                     " Process memory: %u KiB\r\n"
+                     " Small heap: %u KiB, in use %u KiB\r\n"
+                     " Transfer heap: %u KiB now, peak %u KiB\r\n"
+                     " Socket buffers: %u KiB each (max %u), pool %u KiB\r\n"
+                     " Transfer buffers: %d x %u KiB per transfer\r\n"
+                     "211 End\r\n",
+                     (unsigned)(used >> 10), (unsigned)(g_heap_size >> 10),
+                     (unsigned)(mi.uordblks >> 10),
+                     (unsigned)(xfer_now >> 10), (unsigned)(xfer_peak >> 10),
+                     (unsigned)(g_sock_buf >> 10), (unsigned)(g_sock_buf_max >> 10),
+                     (unsigned)(g_sock_pool >> 10), g_pipe_chunks,
+                     (unsigned)(g_pipe_chunk >> 10));
+    if (n < 0 || (size_t)n >= sizeof s->reply_buf)
+        return reply(s, 211, "OK");
+    return send_all(s->ctrl, buf, (size_t)n);
 }
 
 int main(void) {

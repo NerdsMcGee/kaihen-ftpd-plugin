@@ -10,6 +10,13 @@ listens on port **5000**.
   `421 Too many connections` instead of hanging.
 - Passive mode only (`PASV` and `EPSV`).
 - Upload, download, resume (`REST`) and append (`APPE`).
+- Pipelined transfers: a worker thread reads or writes the SD card in
+  512 KiB blocks while the session thread moves the other block over the
+  network, and TCP buffers grow to 256 KiB. About 39 MB/s up and 41 MB/s
+  down over WiFi (the first version did about 9 MB/s up).
+- Small footprint: a fixed 2 MiB heap for the socket pool and sessions;
+  the 1 MiB of buffers each transfer needs is taken from the process heap
+  only while transfers run. `STAT` shows the memory in use.
 - Directory listing (`LIST`, including `LIST -la`, and `NLST`), `SIZE`,
   `MKD`, `RMD`, `DELE`, and rename (`RNFR`/`RNTO`).
 - Transient `accept()` errors are retried, and the listening socket is
@@ -58,6 +65,15 @@ The settings are constants at the top of `source/main.c`:
 | `IDLE_TIMEOUT_MS` | 5 min | Idle control connection timeout |
 | `DATA_ACCEPT_MS` | 30 s | Wait for the client's data connection |
 | `DATA_IO_TIMEOUT_S` | 60 s | Stalled transfer timeout |
+| `PIPE_CHUNKS` | 2 | Transfer buffers per transfer |
+| `PIPE_CHUNK_SIZE` | 512 KiB | Transfer buffer size (halved down to 64 KiB from the small heap if the process heap cannot grow) |
+| `SOCK_BUF_MAX` | 256 KiB | Largest TCP buffer per socket (falls back to 64 KiB) |
+| `SOCK_EFFICIENCY` | 3 | Sockets the pool holds at full buffer size (1.5 MiB pool) |
+| `SMALL_HEAP_SIZE` | 2 MiB | Fixed heap for the socket pool and sessions |
+
+`make BENCH=1` builds `ftpd-bench.nso`, which adds `SITE TUNE <chunk KiB>
+<chunks> <socket KiB>` to try buffer sizes at run time. It is for measuring
+only.
 
 ## License
 

@@ -14,10 +14,17 @@ include $(DEVKITPRO)/libounce/switch2_rules
 
 TARGET   := ftpd
 BUILD    := build
+# make BENCH=1: ftpd-bench.nso with SITE TUNE (buffer sizes at run time),
+# for measuring only; never ship it.
+ifeq ($(BENCH),1)
+TARGET   := ftpd-bench
+BUILD    := build-bench
+BENCH_DEFS := -DFTPD_BENCH
+endif
 SOURCES  := source
 
 ARCH     := $(SWITCH2_CPU) -mtp=soft -fPIE
-CFLAGS   := -g -Wall -Wextra -Wno-unused-parameter -O2 -ffunction-sections -fdata-sections \
+CFLAGS   := -g -Wall -Wextra -Wno-unused-parameter -O2 -ffunction-sections -fdata-sections $(BENCH_DEFS) \
             $(ARCH) $(CPPFLAGS) -I$(LIBNX)/include
 LDFLAGS  := -specs=$(LIBNX)/switch.specs -g $(ARCH) -Wl,-Map,$(BUILD)/$(TARGET).map
 # libounce without mimalloc (see <kaihen/plugin.h>).
@@ -46,6 +53,6 @@ $(TARGET).nso: $(BUILD)/$(TARGET).elf
 	@echo built ... $(notdir $@)
 
 clean:
-	@rm -rf $(BUILD) $(TARGET).nso
+	@rm -rf build build-bench ftpd.nso ftpd-bench.nso
 
 -include $(OFILES:.o=.d)
