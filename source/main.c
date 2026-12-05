@@ -39,6 +39,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -1117,6 +1118,11 @@ static bool accept_one(int listener, int *failures) {
         return ++*failures < 5;
     }
     *failures = 0;
+    // Replies are small and often come in pairs (150, then 226). With Nagle
+    // the second waits for the client to ACK the first, and clients delay
+    // that ACK by 40 ms or more, so every listing stalled. Send replies at once.
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     start_session(fd);
     return true;
 }
