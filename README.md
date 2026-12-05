@@ -17,7 +17,8 @@ listens on port **5000**.
   the 1 MiB of buffers each transfer needs is taken from the process heap
   only while transfers run. `STAT` shows the memory in use.
 - Directory listing (`LIST`, including `LIST -la`, and `NLST`), `SIZE`,
-  `MKD`, `RMD`, `DELE`, and rename (`RNFR`/`RNTO`).
+  `MKD`, `RMD`, `DELE`, and rename (`RNFR`/`RNTO`). Replies on the control
+  connection are sent at once, so browsing folders does not stall.
 - Transient `accept()` errors are retried, and the listening socket is
   rebuilt if it stops working, so the server does not exit.
 - Idle clients are disconnected after 5 minutes. A data connection that is
@@ -31,20 +32,29 @@ only on a network you trust.
 
 Measured on a Switch 2:
 
-| | v1.0.0 | v1.1.0 |
-|---|---|---|
-| Upload, WiFi (256 MiB) | 8.7 MB/s | about 39 MB/s |
-| Download, WiFi (256 MiB) | about 15 MB/s | about 41 MB/s |
-| Upload, wired (512 MiB) | not measured | 101.8 MB/s |
-| Download, wired (512 MiB) | not measured | 96.0 MB/s |
-| Four clients at once, wired | not measured | 100.3 MB/s up, 95.1 MB/s down in total |
-| Memory, idle | 2 MiB heap | 2 MiB heap (2268 KiB for the whole process) |
-| Memory, while transferring | 2 MiB heap | plus 2 MiB for one or two transfers, 4 MiB for three or four, given back afterwards |
+| | v1.0.0 | v1.1.0 | v1.1.1 |
+|---|---|---|---|
+| Directory listing, WiFi | not measured | about 50 ms | about 10 ms |
+| Directory listing, wired | not measured | not measured | about 2 ms |
+| Upload, WiFi (256 MiB) | 8.7 MB/s | about 39 MB/s | about 33 MB/s |
+| Download, WiFi (256 MiB) | about 15 MB/s | about 41 MB/s | about 36 MB/s |
+| Upload, wired (512 MiB) | not measured | 101.8 MB/s | 107.8 MB/s |
+| Download, wired (512 MiB) | not measured | 96.0 MB/s | 113.0 MB/s |
+| Four clients at once, wired | not measured | 100.3 MB/s up, 95.1 MB/s down in total | 106.7 MB/s up, 112.4 MB/s down in total |
+| Memory, idle | 2 MiB heap | 2 MiB heap (2268 KiB for the whole process) | same as v1.1.0 |
+| Memory, while transferring | 2 MiB heap | plus 2 MiB for one or two transfers, 4 MiB for three or four, given back afterwards | same as v1.1.0 |
 
 v1.0.0 received 32 KiB, wrote it to the SD card, and only then received
 again, so the network sat idle during every write. Over WiFi the network
-is now the limit. The idle memory is the same as v1.0.0's; the buffer
-sizes were chosen by measuring, keeping only what makes transfers faster.
+is now the limit, and WiFi results vary from run to run: v1.1.1 moves file
+data exactly as v1.1.0 does. The idle memory is the same as v1.0.0's; the
+buffer sizes were chosen by measuring, keeping only what makes transfers
+faster.
+
+Up to v1.1.0, every directory listing paused for 40 ms or more: the server
+sends two short replies (`150`, then `226`), and the second one waited
+until the client acknowledged the first, which clients deliberately delay.
+v1.1.1 turns that wait off (`TCP_NODELAY` on the control connection).
 
 ## Install
 
@@ -70,7 +80,7 @@ export PATH="$DEVKITPRO/devkitA64/bin:$DEVKITPRO/tools/bin:$PATH"
 make
 ```
 
-This produces `ftpd.nso`. v1.1.0 was built and tested with devkitA64
+This produces `ftpd.nso`. v1.1.1 was built and tested with devkitA64
 `r30-1`, libounce `20261127-1` and libkaihen `20261201.1-1`.
 
 ## Configuration
