@@ -32,22 +32,22 @@ only on a network you trust.
 
 Measured on a Switch 2:
 
-| | v1.0.0 | v1.1.0 | v1.1.1 |
-|---|---|---|---|
-| Directory listing, WiFi | not measured | about 50 ms | about 10 ms |
-| Directory listing, wired | not measured | not measured | about 2 ms |
-| Upload, WiFi (256 MiB) | 8.7 MB/s | about 39 MB/s | about 33 MB/s |
-| Download, WiFi (256 MiB) | about 15 MB/s | about 41 MB/s | about 36 MB/s |
-| Upload, wired (512 MiB) | not measured | 101.8 MB/s | 107.8 MB/s |
-| Download, wired (512 MiB) | not measured | 96.0 MB/s | 113.0 MB/s |
-| Four clients at once, wired | not measured | 100.3 MB/s up, 95.1 MB/s down in total | 106.7 MB/s up, 112.4 MB/s down in total |
-| Memory, idle | 2 MiB heap | 2 MiB heap (2268 KiB for the whole process) | same as v1.1.0 |
-| Memory, while transferring | 2 MiB heap | plus 2 MiB for one or two transfers, 4 MiB for three or four, given back afterwards | same as v1.1.0 |
+| | v1.0.0 | v1.1.1 |
+|---|---|---|
+| Directory listing, WiFi | not measured | about 10 ms |
+| Directory listing, wired | not measured | about 2 ms |
+| Upload, WiFi (256 MiB) | 8.7 MB/s | about 33 MB/s |
+| Download, WiFi (256 MiB) | about 15 MB/s | about 36 MB/s |
+| Upload, wired (512 MiB) | not measured | 107.8 MB/s |
+| Download, wired (512 MiB) | not measured | 113.0 MB/s |
+| Four clients at once, wired | not measured | 106.7 MB/s up, 112.4 MB/s down in total |
+| Memory, idle | 2 MiB heap | 2 MiB heap (2268 KiB for the whole process) |
+| Memory, while transferring | 2 MiB heap | plus 2 MiB for one or two transfers, 4 MiB for three or four, given back afterwards |
 
 v1.0.0 received 32 KiB, wrote it to the SD card, and only then received
-again, so the network sat idle during every write. Over WiFi the network
-is now the limit, and WiFi results vary from run to run: v1.1.1 moves file
-data exactly as v1.1.0 does. The idle memory is the same as v1.0.0's; the
+again, so the network sat idle during every write. v1.1.1 receives and
+writes at the same time, so over WiFi the network is now the limit, and WiFi
+results vary from run to run. The idle memory is the same as v1.0.0's; the
 buffer sizes were chosen by measuring, keeping only what makes transfers
 faster.
 
